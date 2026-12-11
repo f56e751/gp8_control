@@ -66,9 +66,25 @@ PUSH_CLASSES: set[str] = {
 # this fixed bin/chute location; a class with no entry has nowhere to be
 # pushed, so ``execute`` aborts cleanly (the old secondary/plan_throw_landing
 # fallback was throw-legacy and removed 2026-07-14).
+#
+# History (operator-set, 2026-11-26):
+#   until 11-26:  "transparent": (0.85, 0.00, 0.0),   "metal": (0.85, 0.60, 0.0)
+#   11-26 trial:  "transparent": (1.35, -0.33, -0.11), "metal": (1.35, 0.33, -0.11)
+#                 (= the planner's THROW bins, cycle_throw/runner.py CYCLE_BINS_XYZ)
+#   11-26 2nd:    "transparent": (0.85, 0.33, -0.11), "metal": (0.85, 0.60, 0.11)
+#   11-26 3rd:    "transparent": (1.10, 0.33, -0.11), "metal": (1.10, 0.60, 0.11)
+#   11-26 4th:    "transparent": (1.10, -0.33, -0.11), "metal": (1.10, 0.33, -0.11)
+#                 (= the planner's THROW bins with GT_BIN_X=1.10)
+#   11-26 5th:    "transparent": (1.10, 0.33, -0.11), "metal": (1.10, 0.60, -0.11)
+#   11-26 now:    the values below = the planner's THROW bins on the robot PC
+#                 (cycle_throw/runner.py CYCLE_BINS_XYZ with GT_BIN_X=1.10 from
+#                 .env), so a class goes to one place, pushed or thrown
+#                 (operator's decision). Keep them in step by hand when
+#                 GT_BIN_X changes. Only XY steers the push; z places the
+#                 twin's push bin.
 PUSH_BIN_TARGET_MAP: dict[str, tuple] = {
-    "transparent": (0.85, 0.00, 0.0),
-    "metal":       (0.85, 0.60, 0.0),
+    "transparent": (1.10, -0.33, -0.11),
+    "metal":       (1.10, 0.33, -0.11),
 }
 
 
