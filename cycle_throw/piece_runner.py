@@ -306,7 +306,10 @@ class PieceRunner(CycleThrowRunner):
             if tp < ts - self.ahead:
                 return
             steps, kinds, desc = self._steps(items, ts + 0.6, exclude=int(arm["id"]))
-            self._request([{"kind": "throw"}] + steps, kinds, ["throw"] + desc)
+            # Nothing next (a policy's skip, or no object): the link waits where
+            # the throw ends; otherwise above the next object / push.
+            self._request([{"kind": "throw"}] + steps, kinds, ["throw"] + desc,
+                          peek=self._peek(items, ts, int(arm["id"]), steps))
             return
         if not items:
             return
@@ -546,11 +549,35 @@ class PieceRunner(CycleThrowRunner):
         self.log.info(f"[pieces] id={obj.track_id} {obj.class_name}: {why}; thrown instead")
         return True
 
-    def _request(self, steps: list, kinds: dict, desc: list) -> None:
+    def _peek(self, items: list[dict], ts: float, held: int, steps: list):
+        """The throw object the rule would pick after this request's pick (the link may
+        solve that throw ahead; it checks the next request before using it). None if a
+        policy decides, a push comes first or there is nothing."""
+        if self.decide_fn is not None or len(steps) != 1 or steps[0].get("kind") != "pick":
+            return None
+        nxt = int(steps[0]["obj"]["id"])
+        t_est = ts + 1.6
+        for it in self._in_order(items, t_est, exclude=held):
+            if it["o"]["id"] == nxt:
+                continue
+            if it["skill"] != "throw":
+                return None
+            piece = self._piece(it, t_est)
+            if piece is None:
+                return None
+            o = dict(it["o"])
+            o["b"] = int(piece.request["bin"])
+            return o
+        return None
+
+    def _request(self, steps: list, kinds: dict, desc: list, peek=None) -> None:
         self._rid += 1
         self._pending = {"rid": self._rid, "kinds": kinds, "desc": desc,
                          "t_sent": self.mono()}
-        self._send({"t": "plan", "rid": self._rid, "steps": steps})
+        msg = {"t": "plan", "rid": self._rid, "steps": steps}
+        if peek is not None:
+            msg["peek"] = peek
+        self._send(msg)
 
     # planner time (monotonic - t0) <-> ctx clock (wall)
     def _wall(self) -> float:
