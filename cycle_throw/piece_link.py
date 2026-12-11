@@ -141,6 +141,8 @@ def main():
                 on_pong(msg)
             elif kind == "warp" and "warp" in hooks:
                 hooks["warp"](msg)
+            elif kind in ("pause", "resume") and kind in hooks:
+                hooks[kind](msg)
             else:
                 requests.put(msg)
         requests.put({"t": "stop"})       # stdin closed: the app is gone
@@ -169,6 +171,8 @@ def main():
 
     def now():
         with lock:
+            if sync.get("frozen") is not None:
+                return sync["frozen"]
             off = sync["offset"]
         return time.monotonic() + off - t0
 
@@ -679,7 +683,20 @@ def main():
         jq.join()
         send({"t": "warped", "seq": msg.get("seq")})
 
+    def on_pause(msg):
+        """Virtual time: the app's agent is deciding; the clock stands still."""
+        with lock:
+            sync["frozen"] = time.monotonic() + sync["offset"] - t0
+        send({"t": "paused"})             # the app stops this process tree next
+
+    def on_resume(msg):
+        """Run on from where the clock stood, moved back by the app's wait."""
+        with lock:
+            sync["offset"] -= float(msg.get("dt", 0.0))
+            sync["frozen"] = None
+
     hooks["warp"] = on_warp
+    hooks["pause"], hooks["resume"] = on_pause, on_resume
     if VIRTUAL:
         send({"t": "vready"})             # synced, warps are handled from here on
 
