@@ -143,7 +143,7 @@ python -m gp8_control.tools.real2sim track RECORD                          # 실
 | 관찰, 마스크, 정책 불러오기 | `rl/piece_policy.py` (`PieceDecider`, `load_policy`) |
 | 조각 모드 조립 (스킬, 스킬별 클래스, 결정기 연결) | `cycle_throw/piece_stack.py` (`PieceStack`; 실기 `AppPieceStack`, 트윈 `TwinPieceStack`) |
 | 결정 시점, push 묶음, 대체 동작 | `cycle_throw/piece_runner.py` (`_decide`, `_steps_decided`) |
-| push 도달 범위·가속 (조각 모드) | `config/piece_mode.env` (실기 `gp8_cycle` 과 트윈이 같이 읽음) |
+| push 도달 범위·속도·가속·속도 유지 (조각 모드) | `config/piece_mode.env` (실기 `gp8_cycle` 과 트윈이 같이 읽음) |
 | 석션 밸브 지연 | `cycle_throw/runner.py` `VALVE_S` |
 | 컨트롤러 버퍼 규칙 (파이썬) | `controllers/sample_buffer_rules.py` |
 | 보상 | `backends/mujoco_sim.py` (`resolved_object_reward`), 정답 통은 `TwinPieceStack` |
