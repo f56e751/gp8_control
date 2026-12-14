@@ -23,6 +23,22 @@ How it runs:
 
 The algorithm sees ONE env with ``n_steps`` = the whole rollout
 (``AsyncEnvPool.vec_env``), so minibatches and epochs are as with lockstep.
+
+Remote envs (another machine, e.g. robot6): the learner listens
+(``--remote-envs N --remote-listen HOST:PORT``, key in ``GP8_RL_REMOTE_KEY``)
+and the other machine connects its workers with
+
+    GP8_RL_REMOTE_KEY=... python -m gp8_control.rl.async_rollout --connect HOST:PORT --n N
+
+The learner listens on 127.0.0.1 by default (robot17 blocks inbound ports);
+start the remote side through ``ssh -R PORT:127.0.0.1:PORT`` and connect
+to 127.0.0.1:PORT there.
+
+Each remote worker gets the learner's env factory, seed and ``GP8_*`` env vars
+over the connection and then runs ``_worker`` exactly as a local one (same
+code on both machines). A step is ~1 s of planner time and the env's clocks
+stand still while it waits for its action, so the network adds nothing to the
+env's timing.
 Piece env only: ``CauseCreditCallback`` moves rewards along buffer rows of
 one env, which the segment layout does not keep (the piece env sends no
 ``credit_moves``).
@@ -30,10 +46,12 @@ one env, which the segment layout does not keep (the piece env sends no
 
 from __future__ import annotations
 
+import argparse
 import json
 import multiprocessing as mp
+import os
 import time
-from multiprocessing.connection import wait
+from multiprocessing.connection import Client, Listener, wait
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +63,8 @@ from stable_baselines3.common.vec_env.base_vec_env import CloudpickleWrapper
 
 
 def _worker(remote, parent_remote, env_fn_wrapper, seed) -> None:
-    parent_remote.close()
+    if parent_remote is not None:                 # None: a remote worker (no pipe pair)
+        parent_remote.close()
     env = env_fn_wrapper.var()
     remote.send((env.observation_space, env.action_space))
     obs, _ = env.reset(seed=seed)
@@ -108,9 +127,10 @@ class AsyncEnvPool:
     """Envs in worker processes, each stepped on its own (see module docstring).
     Writes the episode log ``monitor_path`` in VecMonitor's format (r, l, t)."""
 
-    def __init__(self, env_fns, *, start_method: str, seed: int, monitor_path: Path) -> None:
+    def __init__(self, env_fns, *, start_method: str, seed: int, monitor_path: Path,
+                 remote_env_fns=(), remote_listen=None, authkey: bytes = b"") -> None:
         ctx = mp.get_context(start_method)
-        self.n = len(env_fns)
+        self.n = len(env_fns) + len(remote_env_fns)
         self.remotes, self.procs = [], []
         for rank, fn in enumerate(env_fns):
             remote, work_remote = ctx.Pipe()
@@ -120,6 +140,18 @@ class AsyncEnvPool:
             work_remote.close()
             self.remotes.append(remote)
             self.procs.append(p)
+        if remote_env_fns:
+            # Remote workers (module docstring): accept one connection per env,
+            # hand it its factory, seed and the GP8_* env vars.
+            env = {k: v for k, v in os.environ.items() if k.startswith("GP8_")}
+            with Listener(remote_listen, authkey=authkey) as listener:
+                print(f"[async] waiting for {len(remote_env_fns)} remote envs on {remote_listen}", flush=True)
+                for k, fn in enumerate(remote_env_fns):
+                    conn = listener.accept()
+                    conn.send(env)        # first, so it is set before the factory's imports
+                    conn.send((CloudpickleWrapper(fn), seed + len(env_fns) + k))
+                    self.remotes.append(conn)
+            print(f"[async] {len(remote_env_fns)} remote envs connected", flush=True)
         obs_space, act_space = self.remotes[0].recv()
         for r in self.remotes[1:]:
             r.recv()
@@ -127,6 +159,7 @@ class AsyncEnvPool:
         self.obs, self.mask = [None] * self.n, [None] * self.n
         self.start = [True] * self.n                 # obs is the first of an episode
         self.waiting = set(range(self.n))            # obs given, no action yet
+        self.dead: set = set()                       # remote envs whose connection broke
         for i, r in enumerate(self.remotes):
             self.obs[i], self.mask[i] = r.recv()
         self._ep_r = [0.0] * self.n
@@ -140,14 +173,27 @@ class AsyncEnvPool:
 
     def send(self, i: int, action: int) -> None:
         self.waiting.discard(i)
-        self.remotes[i].send(("step", int(action)))
+        try:
+            self.remotes[i].send(("step", int(action)))
+        except OSError:
+            self._drop(i)
+
+    def _drop(self, i: int) -> None:
+        """A remote env's connection broke (network, machine): train on without it."""
+        if i not in self.dead:
+            self.dead.add(i)
+            print(f"[async] env {i} lost its connection; {self.n - len(self.dead)} envs left", flush=True)
 
     def replies(self, busy):
         """Block until at least one of the envs ``busy`` has stepped; yields
         (i, reward, term, trunc, info, ep_info or None) and stores its next obs."""
         for r in wait([self.remotes[i] for i in busy]):
             i = self.remotes.index(r)
-            obs, mask, reward, term, trunc, info = r.recv()
+            try:
+                obs, mask, reward, term, trunc, info = r.recv()
+            except (EOFError, OSError):
+                self._drop(i)
+                continue
             self._ep_r[i] += reward
             self._ep_l[i] += 1
             ep = None
@@ -168,7 +214,7 @@ class AsyncEnvPool:
         for r in self.remotes:
             try:
                 r.send(("close", None))
-            except (BrokenPipeError, EOFError):
+            except (EOFError, OSError):
                 pass
         for p in self.procs:
             p.join(timeout=60.0)
@@ -231,6 +277,9 @@ class AsyncMaskablePPO(MaskablePPO):
                 callback.update_locals({"infos": [info], "dones": np.array([tr["done"]])})
                 if not callback.on_step():
                     return False
+            for i in [i for i in busy if i in pool.dead]:   # its transition will not come
+                busy.pop(i)
+                given -= 1
         # every env now waits for its next action (clocks stopped) through the update
         ids = [i for i in range(pool.n) if segs[i]]
         with th.no_grad():
@@ -253,3 +302,39 @@ class AsyncMaskablePPO(MaskablePPO):
         callback.update_locals(locals())
         callback.on_rollout_end()
         return True
+
+
+# ----------------------------------------------------------------------------
+# remote side (module docstring)
+def _remote_worker(address, authkey: bytes) -> None:
+    for _ in range(600):                          # the learner may not listen yet
+        try:
+            conn = Client(address, authkey=authkey)
+            break
+        except ConnectionRefusedError:
+            time.sleep(1.0)
+    else:
+        raise SystemExit(f"no learner on {address}")
+    os.environ.update(conn.recv())
+    env_fn_wrapper, seed = conn.recv()
+    _worker(conn, None, env_fn_wrapper, seed)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Run remote env workers for an async-rollout learner.")
+    ap.add_argument("--connect", required=True, help="the learner's HOST:PORT (--remote-listen)")
+    ap.add_argument("--n", type=int, required=True, help="number of env workers")
+    args = ap.parse_args(argv)
+    host, port = args.connect.rsplit(":", 1)
+    authkey = os.environ["GP8_RL_REMOTE_KEY"].encode()
+    ctx = mp.get_context("fork")
+    procs = [ctx.Process(target=_remote_worker, args=((host, int(port)), authkey)) for _ in range(args.n)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

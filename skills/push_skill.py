@@ -51,10 +51,11 @@ if TYPE_CHECKING:
 # Classes this skill ACCEPTS (PushSkill.can_handle). The ActionSelector routes
 # by app Config.SKILL_BY_CLASS; this set is the skill's own guard so it refuses
 # anything it shouldn't handle (selector then falls back to throw). Cans
-# ("metal") are pushed; PET bottles ("transparent") are suctioned/thrown, so
-# they are intentionally NOT in this set.
+# ("metal") are pushed; PET bottles ("transparent") are routed to throw by
+# SKILL_BY_CLASS but accepted here so the piece-mode policy may push them.
 PUSH_CLASSES: set[str] = {
     "metal",
+    "transparent",
 }
 
 # NOTE: the old per-class PUSH_THETA_MAP is gone — the push heading is the
@@ -67,7 +68,7 @@ PUSH_CLASSES: set[str] = {
 # pushed, so ``execute`` aborts cleanly (the old secondary/plan_throw_landing
 # fallback was throw-legacy and removed 2026-07-14).
 PUSH_BIN_TARGET_MAP: dict[str, tuple] = {
-    "transparent": (0.85, 0.00, 0.0),
+    "transparent": (0.85, -0.60, 0.0),
     "metal":       (0.85, 0.60, 0.0),
 }
 

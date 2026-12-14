@@ -122,17 +122,23 @@ def cycle_sim_config(cfg=None):
     the belt; the runner tells the planner the real object top instead
     (``sim_object_top``). Belt speed: the plan's (GT_BELT) unless
     GP8_SIM_BELT_SPEED is set.
-    Classes that ``cfg.SKILL_BY_CLASS`` routes to push also get their push bin
-    (``push_<class>``, same as bins_from_config)."""
+    Bins: ONE bin per class, named by the class, whatever skill handled the
+    object. It spans the planner's throw aim point (CYCLE_BINS_XYZ, 0.15 m
+    margin) and the push target (PUSH_BIN_TARGET_MAP, 0.20 m margin), with
+    the push bin's rim. Classes without a push target (paper) get no bin."""
     from gp8_control.backends.mujoco_sim import SimBin, SimConfig
+    from gp8_control.skills.push_skill import PUSH_BIN_TARGET_MAP
 
-    bins = [SimBin(cls, "throw", x, y, z, 0.15) for cls, (x, y, z) in CYCLE_BINS_XYZ.items()]
-    if cfg is not None and not (cfg.FORCE_SKILL and cfg.FORCE_SKILL != "push"):
-        from gp8_control.skills.push_skill import PUSH_BIN_TARGET_MAP
-        for cls, skill in dict(cfg.SKILL_BY_CLASS).items():
-            xyz = PUSH_BIN_TARGET_MAP.get(cls)
-            if (cfg.FORCE_SKILL or skill) == "push" and xyz is not None:
-                bins.append(SimBin(f"push_{cls}", "push", *map(float, xyz), 0.20))
+    bins = []
+    for cls, (tx, ty, _tz) in CYCLE_BINS_XYZ.items():
+        push = PUSH_BIN_TARGET_MAP.get(cls)
+        if push is None:
+            continue
+        px, py, pz = map(float, push)
+        x0, x1 = min(tx - 0.15, px - 0.20), max(tx + 0.15, px + 0.20)
+        y0, y1 = min(ty - 0.15, py - 0.20), max(ty + 0.15, py + 0.20)
+        bins.append(SimBin(cls, "push", 0.5 * (x0 + x1), 0.5 * (y0 + y1), pz,
+                           half_w=0.5 * (y1 - y0), half_x=0.5 * (x1 - x0)))
     # Servo gains: the position servo lags a moving command by about
     # (kv + joint damping) / kp (12000/220: 17 ms). The real arm's encoder
     # follows the filter model with no extra lag (2026-11-24 HW recording:

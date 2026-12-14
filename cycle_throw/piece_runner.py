@@ -391,7 +391,7 @@ class PieceRunner(CycleThrowRunner):
                 if n_push >= self.push_max:
                     rec["result"] = "deferred: push limit of this request"
                     break                     # the next request takes it
-                r = self._push_step(it, t_est)
+                r = self._push_step(dict(it, skill="push"), t_est)
                 if r is None:
                     rec["result"] = "push not possible now (asked again)"
                     continue                  # not possible now; ask again
