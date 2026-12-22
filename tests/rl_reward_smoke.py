@@ -107,7 +107,7 @@ def main(argv=None) -> int:
                 actual_bin_name=None,
                 class_bin_name="throw",
                 collateral=False,
-            ) == 0.0,
+            ) == -0.3,
         ),
         ("class bin metal", class_bin_name_for("metal") == "push_metal"),
         ("class bin transparent", class_bin_name_for("transparent") == "throw"),

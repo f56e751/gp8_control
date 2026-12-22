@@ -262,7 +262,8 @@ class SimBin:
     x: float
     y: float
     rim_z: float = 0.0
-    half_w: float = 0.20   # inner half-width [m]
+    half_w: float = 0.20   # inner half-width [m] (along y; along x too unless half_x is set)
+    half_x: float | None = None   # inner half-length along x [m]; None = square
 
 
 # Mirror of the app defaults (Config.THROW_GOAL_X/Y, THROW_VIZ_IMPACT_Z and
@@ -293,10 +294,13 @@ def resolved_object_reward(
     collateral: bool,
 ) -> float:
     """Outcome-based: +1 in its class bin (picked or knocked in), -0.3 if picked
-    or knocked off anywhere else, 0 if it just rides past."""
+    or knocked off anywhere else, -GP8_RL_MISS_PENALTY (default 0.3) if it just
+    rides past (missed: nothing handled it)."""
     if actual_bin_name is not None and actual_bin_name == class_bin_name:
         return 1.0
-    return -0.3 if (manipulated or collateral) else 0.0
+    if manipulated or collateral:
+        return -0.3
+    return -_env_float("GP8_RL_MISS_PENALTY", 0.3)
 
 
 def bins_from_config(cfg=None) -> tuple:
@@ -453,6 +457,9 @@ class SimConfig:
     # Set rate; the active box pool and spawn clearance keep the real inflow below it.
     spawn_rate_hz_range: tuple[float, float] = field(
         default_factory=lambda: _env_float_range("GP8_SIM_SPAWN_RATE_HZ_RANGE", (0.5, 2.0)))
+    # > 0: the episode's rate is drawn uniformly from the grid lo, lo+step, .., hi
+    # instead of the continuous range (e.g. 0.1 over 0.1,0.7 = 7 rates).
+    spawn_rate_hz_step: float = field(default_factory=lambda: _env_float("GP8_SIM_SPAWN_RATE_HZ_STEP", 0.0))
     spawn_x_range: tuple[float, float] = field(
         default_factory=lambda: _env_float_range("GP8_SIM_SPAWN_X_RANGE", (0.30, 0.58)))
     random_class: bool = field(default_factory=lambda: _env_bool("GP8_SIM_RANDOM_CLASS", True))
@@ -571,15 +578,16 @@ def _add_bin(spec, base_pos, b: SimBin) -> None:
     body = spec.worldbody.add_body(name=f"sim_bin_{b.name}", pos=[bx + b.x, by + b.y, 0.0])
     rgba = list(_BIN_RGBA.get(b.kind, (0.8, 0.8, 0.2, 0.3)))
     hw, t = b.half_w, _BIN_WALL_T
+    hx = b.half_w if b.half_x is None else b.half_x
     body.add_geom(name=f"sim_bin_{b.name}_floor", type=mujoco.mjtGeom.mjGEOM_BOX,
-                  size=[hw + t, hw + t, _BIN_FLOOR_Z], pos=[0.0, 0.0, _BIN_FLOOR_Z],
+                  size=[hx + t, hw + t, _BIN_FLOOR_Z], pos=[0.0, 0.0, _BIN_FLOOR_Z],
                   rgba=rgba)
     hh = 0.5 * rim
     for tag, pos, size in (
-        ("xp", [hw + t / 2, 0.0, hh], [t / 2, hw + t, hh]),
-        ("xn", [-hw - t / 2, 0.0, hh], [t / 2, hw + t, hh]),
-        ("yp", [0.0, hw + t / 2, hh], [hw + t, t / 2, hh]),
-        ("yn", [0.0, -hw - t / 2, hh], [hw + t, t / 2, hh]),
+        ("xp", [hx + t / 2, 0.0, hh], [t / 2, hw + t, hh]),
+        ("xn", [-hx - t / 2, 0.0, hh], [t / 2, hw + t, hh]),
+        ("yp", [0.0, hw + t / 2, hh], [hx + t, t / 2, hh]),
+        ("yn", [0.0, -hw - t / 2, hh], [hx + t, t / 2, hh]),
     ):
         body.add_geom(name=f"sim_bin_{b.name}_{tag}", type=mujoco.mjtGeom.mjGEOM_BOX,
                       size=size, pos=pos, rgba=rgba)
@@ -910,7 +918,13 @@ class SimCore:
             self._script_start_req = spec.get("t_ref", "sim_start") != "planner_t0"
         if self.cfg.randomize:
             self.cfg.belt_speed = float(self._rng.uniform(*self.cfg.belt_speed_range))
-            self._random_spawn_rate_hz = float(self._rng.uniform(*self.cfg.spawn_rate_hz_range))
+            lo, hi = self.cfg.spawn_rate_hz_range
+            step = self.cfg.spawn_rate_hz_step
+            if step > 0.0:
+                grid = lo + step * np.arange(int(round((hi - lo) / step)) + 1)
+                self._random_spawn_rate_hz = round(float(self._rng.choice(grid)), 6)
+            else:
+                self._random_spawn_rate_hz = float(self._rng.uniform(lo, hi))
             if self._random_spawn_rate_hz > 0.0:
                 self._next_random_spawn_time = float(
                     self._rng.exponential(1.0 / self._random_spawn_rate_hz)
@@ -1188,6 +1202,23 @@ class SimCore:
                 return True
         return False
 
+    def resolve_missed(self, sim_object_id: int | None) -> bool:
+        """Its last chance to be handled has passed: emit its miss reward now
+        instead of when it rides off the belt end (no repeat)."""
+        if sim_object_id is None:
+            return False
+        with self.lock:
+            for i, serial in enumerate(self._box_serial):
+                if int(serial) != int(sim_object_id) or self._box_state[i] == self._FREE:
+                    continue
+                if self._box_manipulated[i] or self._box_reward_done[i]:
+                    return False
+                base = self._to_base(self._box_joints[i].qpos[0:3])
+                self._emit_reward_event(i, base, None, collateral=False)
+                self._box_reward_done[i] = True
+                return True
+        return False
+
     def is_object_live(self, sim_object_id: int | None) -> bool:
         """Whether a sim object id still refers to an active physical box."""
         if sim_object_id is None:
@@ -1288,6 +1319,13 @@ class SimCore:
             if self._suction_attempt_ok is None:
                 p = float(np.clip(self._box_suction_p[i], 0.0, 1.0))
                 self._suction_attempt_ok = bool(float(self._suction_rng.random()) < p)
+                if (not self._suction_attempt_ok and self._box_manipulated[i]
+                        and not self._box_reward_done[i]):
+                    # The pick failed here (no retry follows): its reward now,
+                    # on the step that chose it, not when it rides off the belt.
+                    self._emit_reward_event(i, self._to_base(jnt.qpos[0:3]), None,
+                                            collateral=False)
+                    self._box_reward_done[i] = True
             if not self._suction_attempt_ok:
                 return
             self._weld_box(i)
@@ -1572,7 +1610,8 @@ class SimCore:
     def _bin_at(self, base_xyz) -> SimBin | None:
         """The bin whose footprint contains base_xyz below its rim, if any."""
         for b in self.bins:
-            if (abs(base_xyz[0] - b.x) <= b.half_w and abs(base_xyz[1] - b.y) <= b.half_w
+            hx = b.half_w if b.half_x is None else b.half_x
+            if (abs(base_xyz[0] - b.x) <= hx and abs(base_xyz[1] - b.y) <= b.half_w
                     and base_xyz[2] < b.rim_z):
                 return b
         return None

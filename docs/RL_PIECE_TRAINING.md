@@ -90,8 +90,8 @@ $PY -m gp8_control.tools.train_ppo_smoke --env piece --out-dir $OUT \
   지점 위, 다음이 push 면 그 백스윙 위, 다음이 없으면 (skip 포함) 던지기가 끝난 곳 위. 다음 계획이 늦거나 거절돼도
   같은 위치에서 기다린다. 예전의 고정 상류 대기점 (0.40, +0.51) 은 이 자세들을 모두 못 구할 때만 쓴다.
 - **보상**: 트윈의 물체 결과. 던진 물체는 클래스 통, 친 물체는 `push_<클래스>` 통에 들어가면 +1, 다른 곳 -0.3,
-  아무도 안 건드리고 지나가면 0. (보고서의 "놓친 물체 감점 -0.3" 옵션 `GP8_RL_MISS_PENALTY` 는 이 코드에 아직 없다.
-  넣는다면 `backends/mujoco_sim.py` `resolved_object_reward` 한 곳에.)
+  아무도 안 건드리고 지나가면 놓친 물체 감점 `-GP8_RL_MISS_PENALTY` (기본 0.3, `0` 이면 예전처럼 0).
+  한 곳: `backends/mujoco_sim.py` `resolved_object_reward`.
 
 ## 6. 평가: 시뮬레이터에서 모델 돌려 보기
 

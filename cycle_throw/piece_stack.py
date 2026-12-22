@@ -170,9 +170,8 @@ class TwinPieceStack(PieceStack):
         bin_names = {b.name for b in sim.core.bins}
 
         def on_execute(o, skill):
-            # The twin's bins: the planner's class bins (thrown) and "push_<class>"
-            # (pushed); the right one depends on the skill that handled the object.
-            want = f"push_{o.class_name}" if skill == "push" else o.class_name
+            # The twin's bins: one per class (cycle_sim_config), thrown or pushed.
+            want = o.class_name
             if want not in bin_names:
                 want = class_bin_name_for(o.class_name)
             sim.core.mark_manipulated(o.sim_object_id, skill, want)

@@ -46,6 +46,7 @@ SIM_ENV_KEYS = (
     "GP8_SIM_PROFILE",
     "GP8_RL_OBS_NOISE",
     "GP8_RL_DECISION_LATENCY",
+    "GP8_RL_MISS_PENALTY",
     "GP8_PUSH_GUARD",
     "GP8_PUSH_PERCEPTION_LAG",
     "GP8_SIM_PERCEPTION_LAG",
@@ -156,9 +157,18 @@ def _make_training_env(args, Monitor, SubprocVecEnv, VecMonitor):
         args_dict = vars(args).copy()
         monitor_path = Path(args.out_dir).expanduser().resolve() / "monitor_logs" / "vec_monitor.csv"
         monitor_path.parent.mkdir(parents=True, exist_ok=True)
-        pool = AsyncEnvPool([_make_subproc_env(rank, args_dict) for rank in range(int(args.n_envs))],
+        n_local, n_remote = int(args.n_envs), int(args.remote_envs)
+        remote_listen, authkey = None, b""
+        if n_remote > 0:
+            host, port = args.remote_listen.rsplit(":", 1)
+            remote_listen = (host, int(port))
+            authkey = os.environ["GP8_RL_REMOTE_KEY"].encode()
+        pool = AsyncEnvPool([_make_subproc_env(rank, args_dict) for rank in range(n_local)],
                             start_method=args.vec_start_method, seed=int(args.seed),
-                            monitor_path=monitor_path)
+                            monitor_path=monitor_path,
+                            remote_env_fns=[_make_subproc_env(n_local + k, args_dict)
+                                            for k in range(n_remote)],
+                            remote_listen=remote_listen, authkey=authkey)
         return pool.vec_env
     if int(args.n_envs) <= 1:
         return _make_monitored_env(args, Monitor, rank=0)
@@ -315,7 +325,13 @@ def train(args) -> int:
     t0 = time.time()
     try:
         if args.model:
-            model = MaskablePPO.load(
+            algo = MaskablePPO
+            if args.async_rollout:
+                from gp8_control.rl.async_rollout import AsyncMaskablePPO
+
+                algo = AsyncMaskablePPO
+            # n_steps comes from the saved model: resume with the same env count.
+            model = algo.load(
                 args.model,
                 env=env,
                 device=args.device,
@@ -339,7 +355,7 @@ def train(args) -> int:
             if args.async_rollout:
                 from gp8_control.rl.async_rollout import AsyncMaskablePPO
 
-                algo, n_steps = AsyncMaskablePPO, args.n_steps * args.n_envs
+                algo, n_steps = AsyncMaskablePPO, args.n_steps * (args.n_envs + args.remote_envs)
             model = algo(
                 "MlpPolicy",
                 env,
@@ -357,9 +373,15 @@ def train(args) -> int:
         start_timesteps = int(getattr(model, "num_timesteps", 0))
         from gp8_control.rl.credit import CauseCreditCallback
 
+        callback = CauseCreditCallback()
+        if args.checkpoint_steps > 0:     # resume from one: --model <zip>, --timesteps = steps still to go
+            from stable_baselines3.common.callbacks import CallbackList, CheckpointCallback
+
+            callback = CallbackList([callback, CheckpointCallback(
+                save_freq=args.checkpoint_steps, save_path=str(out_dir / "checkpoints"), name_prefix="ppo")])
         model.learn(
             total_timesteps=args.timesteps,
-            callback=CauseCreditCallback(),
+            callback=callback,
             progress_bar=args.progress,
             reset_num_timesteps=reset_num_timesteps,
         )
@@ -386,6 +408,7 @@ def train(args) -> int:
             "resume_model_path": str(args.model),
             "seed": int(args.seed),
             "n_envs": int(args.n_envs),
+            "remote_envs": int(args.remote_envs),
             "n_steps": int(args.n_steps),
             "async_rollout": bool(args.async_rollout),
             "batch_size": int(args.batch_size),
@@ -580,12 +603,19 @@ def parse_args(argv=None):
     parser.add_argument("--tail-seconds", type=float, default=2.0)
     parser.add_argument("--trace-jsonl", default="")
     parser.add_argument("--n-steps", type=int, default=64)
+    parser.add_argument("--checkpoint-steps", type=int, default=0,
+                        help="save the model every this many steps to <out-dir>/checkpoints (0: off)")
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--n-envs", type=int, default=1)
     parser.add_argument("--vec-start-method", default="fork")
     parser.add_argument("--async-rollout", action="store_true",
                         help="piece env only: step every env on its own instead of in lockstep "
                              "(rl/async_rollout.py); not with --model or --eval-episodes > 0")
+    parser.add_argument("--remote-envs", type=int, default=0,
+                        help="with --async-rollout: envs on another machine, besides --n-envs local "
+                             "ones; they connect to --remote-listen (rl/async_rollout.py)")
+    parser.add_argument("--remote-listen", default="127.0.0.1:47800",
+                        help="HOST:PORT the learner listens on for remote envs (reach it with ssh -R)")
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--ent-coef", type=float, default=0.0)
     parser.add_argument(
@@ -619,8 +649,10 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.max_episode_seconds is not None and args.max_episode_seconds <= 0.0:
         args.max_episode_seconds = None
-    if args.async_rollout and (args.env != "piece" or args.model or args.eval_episodes > 0):
-        parser.error("--async-rollout needs --env piece, no --model and --eval-episodes 0")
+    if args.remote_envs > 0 and not args.async_rollout:
+        parser.error("--remote-envs needs --async-rollout")
+    if args.async_rollout and (args.env != "piece" or args.eval_only or args.eval_episodes > 0):
+        parser.error("--async-rollout needs --env piece, no --eval-only and --eval-episodes 0")
     return args
 
 

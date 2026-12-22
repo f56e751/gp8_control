@@ -22,8 +22,10 @@ How it runs:
   the action. Actions and observations are those of ``GP8RecyclingEnv``
   (``[slot, skill]``, slot ``max_objects`` = skip; skill 0 throw, 1 push).
 * reward: the twin's object outcomes (+1 in the bin of the skill used, -0.3
-  wrong bin / floor, 0 untouched; ``resolved_object_reward``), summed over the
-  time until the next decision.
+  wrong bin / floor, -GP8_RL_MISS_PENALTY missed; ``resolved_object_reward``),
+  summed over the time until the next decision. A missed object that was
+  offered is resolved when its reach window closes (``_resolve_missed``), so
+  the penalty lands on the step of its last offer, not at the belt end.
 
 The planner link runs as a local child process per env (GP8_CYCLE_PLANNER_HOST
 is cleared); each reset starts a new twin and link (a few seconds).
@@ -152,6 +154,9 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         self._to_agent = queue.Queue()
         self._from_agent = queue.Queue()
         self._t_start = None
+        self._n_decide = 0
+        self._offered_at: dict = {}       # track id -> (decision, candidate item)
+        self._chosen_at: dict = {}        # track id -> decision the agent chose it
 
         def ok():
             if self._stop:
@@ -212,6 +217,10 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         """decide_fn: hand the decision to the agent and wait for step()."""
         if self._stop:
             return None
+        self._n_decide += 1
+        self._resolve_missed(runner, cands, t_from)
+        for c in cands:
+            self._offered_at[int(c["o"]["id"])] = (self._n_decide, c)
         obs = self._observe()
         mask = self._stack.decider.mask(cands)
         self._last_mask = mask
@@ -223,7 +232,28 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         a = self._from_agent.get()
         if a is None or self._stop:
             return None
-        return self._stack.decider.to_choice(a, cands, mask, slots)
+        choice = self._stack.decider.to_choice(a, cands, mask, slots)
+        if choice is not None:
+            self._chosen_at[int(choice[0]["o"]["id"])] = self._n_decide
+        return choice
+
+    def _resolve_missed(self, runner, cands, t_from) -> None:
+        """Miss penalty on the decision that let the object go: an object
+        offered before, not chosen since, not taken, and now past the reach
+        window (at t_from, by the runner's own rule) is resolved now, so its
+        reward lands on the step of its last offer. Objects never offered or
+        chosen but never taken keep the belt-end penalty."""
+        now_ids = {int(c["o"]["id"]) for c in cands}
+        for tid, (k, item) in list(self._offered_at.items()):
+            if tid in now_ids:
+                continue
+            if tid in runner._taken or self._chosen_at.get(tid, -1) >= k:
+                del self._offered_at[tid]
+                continue
+            if runner._in_order([item], t_from):
+                continue                          # still reachable: may be offered again
+            self._sim.core.resolve_missed(getattr(item["obj"], "sim_object_id", None))
+            del self._offered_at[tid]
 
 
 # ----------------------------------------------------------------------------

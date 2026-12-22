@@ -284,9 +284,13 @@ def main():
         return (kv * VU, ka * VU, kj * VU, QLO, QHI)
 
     batch_s = []                                          # measured move-batch durations
+    rest_s = []                                           # measured end solves (post-throw default)
 
     def batch_est():
         return max(batch_s[-8:]) if batch_s else 0.8
+
+    def rest_est():
+        return max(rest_s[-8:]) if rest_s else 0.5
 
     def solve_moves(jobs):
         """jobs: (name, q0, v0, a0, q1, v1, zmin, xmin) -> realized p2p pieces, solved in
@@ -1246,8 +1250,8 @@ def main():
             n_rounds = (1 if any(x.get("kind") == "push" for x in steps) else 0) + \
                 (2 if ob is not None else 0) + 1
             t_dead_nlp = t_dead - n_rounds * batch_est()
-            if t_dead_nlp < now() + 0.3:
-                t_dead_nlp = t_dead
+            if t_dead_nlp < now() + 0.3:            # the end solve still has to fit before t_dead
+                t_dead_nlp = t_dead - rest_est()
             key_n = pos(oa, ts) + (xw, yin(xw) + 0.06) + (oa["b"], zo(oa), top)
             c = c_reuse
             if c is None and FA and FA_PIPE:
@@ -1259,6 +1263,20 @@ def main():
             ev["releases"].append(t_rel)
             tcut = float(c["tt"][IW1])
             F = (ts + tcut, c["Q"][IW1], c["V"][IW1], c["A"][IW1])
+            buf.add(ts, c, t_cut=tcut)
+            suction(False, t_rel)
+            k_cut = int(np.floor((ts + tcut) / DT))
+            k1 = min(int(np.floor(min(k_[0] for k_ in keys) / DT)) - D - L // 2 - 2, k_cut - L - 1)
+            k_a = kc
+            if throw_start_k is not None:              # committed already (filter-aware attempt)
+                k_a = throw_start_k
+            elif k1 - kc >= 20:                        # the throw up to just before its release keys
+                # Queued before the end solve below: it reads only the throw
+                # (up to k1 + L < k_cut), and a solve cut at its deadline leaves
+                # CMD_MARGIN for this fit, not for the end solve as well.
+                cq_add([dict(ka=kc, n=k1 - kc, keys=[], name=f"{name} throw start", look=L - D)],
+                       lazy=False)
+                k_a = k1
             # The safe default goes out at once, lazily (one move from the
             # release-window end). A better plan replaces it only if it is
             # ready before the default's first chunk is due; however long
@@ -1266,6 +1284,7 @@ def main():
             # the next object (pick) or the next push's backswing, else where
             # the throw ends (post_throw_rest). The fixed upstream wait point
             # (rt_cont's own end) only if none of those can be reached.
+            w_rest = time.time()
             fallback, rest_at = None, None
             why_r: list = []
             for q_r, label in post_throw_rest(F, nxt, ob, why_r):
@@ -1286,18 +1305,10 @@ def main():
                 tag = "%02d" % round(xw_end * 100)
                 fallback = dict(tt=E["tt_" + tag], Q=E["Q_" + tag], V=E["V_" + tag],
                                 A=E["A_" + tag], J=E["J_" + tag])
-            buf.add(ts, c, t_cut=tcut)
-            suction(False, t_rel)
             t_fb = buf.add(ts + tcut, fallback)
-            k_cut = int(np.floor((ts + tcut) / DT))
-            k1 = min(int(np.floor(min(k_[0] for k_ in keys) / DT)) - D - L // 2 - 2, k_cut - L - 1)
-            k_a = kc
-            if throw_start_k is not None:              # committed already (filter-aware attempt)
-                k_a = throw_start_k
-            elif k1 - kc >= 20:                        # the throw up to just before its release keys
-                cq_add([dict(ka=kc, n=k1 - kc, keys=[], name=f"{name} throw start", look=L - D)],
-                       lazy=False)
-                k_a = k1
+            rest_s.append(time.time() - w_rest)
+            log(f"{name} end solve: {rest_s[-1]:.2f} s, "
+                f"default from {k_a * DT - now():+.2f} s")
             k_fb = int(np.floor(t_fb / DT)) + L + 20
             fb = chunks(k_a, k_fb, keys, [], 0, True, chmax=TAIL_CH)
             cq_add([dict(j, name=f"{name} default {i + 1}/{len(fb)}") for i, j in enumerate(fb)],
