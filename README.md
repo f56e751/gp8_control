@@ -80,8 +80,10 @@ gp8_control 을 다시 빌드할 때는 드라이버 작업공간을 먼저 불�
 | 변수 (조각 모드) | 기본 | 의미 |
 |---|---|---|
 | `GP8_PUSH_HEIGHT` | 0.03 | push 접촉 높이 [m] (실기 0.00~0.01 확인) |
-| `GP8_PUSH_ACCEL` | 12 | push 가속 [m/s²]. 24 면 도움닫기가 짧을 때 세진다 |
-| `GP8_PUSH_MAX_REACH` | 0.70 (gp8_cycle) | push 를 칠 수 있는 반경 [m] (skill 모드 0.65) |
+| `GP8_PUSH_SPEED` | 2.0 | push 속도 [m/s] (조각 모드는 `config/piece_mode.env` 의 3.0; 실측 접촉 속도 2.4 m/s) |
+| `GP8_PUSH_ACCEL` | 12 | push 가속 [m/s²] (조각 모드는 `config/piece_mode.env` 의 36) |
+| `GP8_PUSH_HOLD_S` | 0 (끔) | 타격 뒤 속도를 유지하는 시간 [s] (조각 모드는 `config/piece_mode.env` 의 0.05). 없으면 타격 직후 감속이 접촉 속도를 깎는다 |
+| `GP8_PUSH_MAX_REACH` | 0.65 | push 를 칠 수 있는 반경 [m] (조각 모드는 `config/piece_mode.env`; 0.70 은 팔로스루가 5 cm 로 잘려 접촉 속도가 떨어짐) |
 | `GP8_PIECE_REACH_HI` | 0.65 | 집기 반경 [m] (트윈 0.70 문제없음, 실기 미확인) |
 | `GP8_PIECE_PICK_SOFT_DZ` / `_SOFT_T` | 0.03 m / 0.25 s | 집기 마지막 구간 부드러운 착지 |
 | `GP8_CYCLE_TOP_Z` | 0.042 (gp8_cycle) | 물체 윗면 높이 [m] (석션 목표 높이) |

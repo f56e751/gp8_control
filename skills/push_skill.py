@@ -67,9 +67,25 @@ PUSH_CLASSES: set[str] = {
 # this fixed bin/chute location; a class with no entry has nowhere to be
 # pushed, so ``execute`` aborts cleanly (the old secondary/plan_throw_landing
 # fallback was throw-legacy and removed 2026-07-14).
+#
+# History (operator-set, 2026-11-26):
+#   until 11-26:  "transparent": (0.85, 0.00, 0.0),   "metal": (0.85, 0.60, 0.0)
+#   11-26 trial:  "transparent": (1.35, -0.33, -0.11), "metal": (1.35, 0.33, -0.11)
+#                 (= the planner's THROW bins, cycle_throw/runner.py CYCLE_BINS_XYZ)
+#   11-26 2nd:    "transparent": (0.85, 0.33, -0.11), "metal": (0.85, 0.60, 0.11)
+#   11-26 3rd:    "transparent": (1.10, 0.33, -0.11), "metal": (1.10, 0.60, 0.11)
+#   11-26 4th:    "transparent": (1.10, -0.33, -0.11), "metal": (1.10, 0.33, -0.11)
+#                 (= the planner's THROW bins with GT_BIN_X=1.10)
+#   11-26 5th:    "transparent": (1.10, 0.33, -0.11), "metal": (1.10, 0.60, -0.11)
+#   11-26 now:    the values below = the planner's THROW bins on the robot PC
+#                 (cycle_throw/runner.py CYCLE_BINS_XYZ with GT_BIN_X=1.10 from
+#                 .env), so a class goes to one place, pushed or thrown
+#                 (operator's decision). Keep them in step by hand when
+#                 GT_BIN_X changes. Only XY steers the push; z places the
+#                 twin's push bin.
 PUSH_BIN_TARGET_MAP: dict[str, tuple] = {
-    "transparent": (0.85, -0.60, 0.0),
-    "metal":       (0.85, 0.60, 0.0),
+    "transparent": (1.10, -0.33, -0.11),
+    "metal":       (1.10, 0.33, -0.11),
 }
 
 
@@ -449,6 +465,34 @@ PUSH_SWEEP_ACCEL: float = float(os.environ.get("GP8_PUSH_SWEEP_ACCEL", "5.0"))
 # overshoot, not a floor dive) and a guided ramp beats the 10 ms stop wall it
 # replaces (which dove the EE 3 cm below the plane, HW 2026-07-14 19:51).
 PUSH_SWEEP_DECEL: float = float(os.environ.get("GP8_PUSH_SWEEP_DECEL", "20.0"))
+
+
+# ---- Speed hold after the stroke (2026-12-01) --------------------------------
+# After the stroke's last knot the arm keeps the stroke's EXIT JOINT VELOCITY
+# for this long [s] before the chain / the planner's move starts (0 = off, the
+# behaviour until now). Why: the controller realizes a command as its average
+# over ~0.28 s, so a command that brakes right after the (reach-capped, 5-9 cm)
+# follow-through pulls the REALIZED contact speed down. Measured on the robot
+# (encoder, 2026-12-01, reach 0.65): 1.73-1.81 m/s for a 2.0 m/s command.
+# Holding the joint velocity needs no acceleration, cannot fail IK (joint
+# space) and lifts the paddle off the belt on its own; offline with the
+# identified filter 0.05 s gives 1.84-1.89 m/s whatever move follows, and more
+# hold adds < 0.05 m/s. The hold ends early at a joint limit, if the paddle
+# would sink, or at PUSH_HOLD_MAX_RADIUS (the TCP leaves the 0.70 stroke cap:
+# 0.05 s reaches about 0.79-0.83 m). Read at call time (the twin sets its
+# environment after this module is imported).
+PUSH_HOLD_MAX_RADIUS: float = float(os.environ.get("GP8_PUSH_HOLD_MAX_R", "0.85"))
+PUSH_HOLD_LIMIT_MARGIN: float = np.radians(3.0)
+
+
+def _hold_s() -> float:
+    """Speed-hold time after the stroke [s] (``GP8_PUSH_HOLD_S``, 0 = off)."""
+    if PUSH_STROKE_MODE == "sweep":          # the sweep stroke ends at rest
+        return 0.0
+    try:
+        return max(0.0, float(os.environ.get("GP8_PUSH_HOLD_S", "") or 0.0))
+    except ValueError:
+        return 0.0
 
 
 def _stroke_accel() -> float:
@@ -936,9 +980,15 @@ class PushSkill(ManipulationSkill):
             return SkillResult(False, f"too late from this pose by {t_start - t0:.2f} s")
         meta = self._last_push_meta
         i_cut = int(round(float(meta.get("stroke_end_s", t_contact)) / dt))
+        i_cut = min(max(i_cut, int(round(t_contact / dt)) + 1), len(U) - 1)
+        # End of the Cartesian stroke (before the speed hold): the pose the arm
+        # lifts to afterwards is above THIS point, so the hold's extra reach is
+        # not asked of the lift pose's IK.
+        i_lift = int(round(float(meta.get("stroke_line_end_s", i_cut * dt)) / dt))
+        i_lift = min(max(i_lift, int(round(t_contact / dt)) + 1), i_cut)
         return MotionPiece(kind="filtered", t0=t0, dt=dt, Q=U,
                            meta={"i_contact": int(round(t_contact / dt)),
-                                 "i_cut": min(max(i_cut, int(round(t_contact / dt)) + 1), len(U) - 1)},
+                                 "i_cut": i_cut, "i_lift": i_lift},
                            detail=f"push {target.class_name} id={target.track_id}: contact "
                                   f"{t_contact:.2f} s, stroke end {i_cut * dt:.2f} s after fire")
 
@@ -1466,6 +1516,21 @@ class PushSkill(ManipulationSkill):
         else:
             push_end_dq = vel_stroke[:, -1]
 
+        # SPEED HOLD: keep the exit joint velocity for a moment so the realized
+        # contact speed is not pulled down by whatever move follows (see
+        # _hold_s). The chain / the planner's move then starts from the hold's
+        # end, still at the exit velocity. stroke_line_end_s stays the end of
+        # the Cartesian stroke (piece mode lifts to above THAT point).
+        stroke_line_end_s = stroke_end_s
+        hold = self._build_speed_hold(push_end_q, push_end_dq, stroke_end_s)
+        if hold is not None:
+            traj_hold, vel_hold, ts_hold = hold
+            seg_traj.append(traj_hold)
+            seg_vel.append(vel_hold)
+            seg_ts.append(ts_hold)
+            push_end_q = traj_hold[:, -1]
+            stroke_end_s = float(ts_hold[-1])
+
         if append_chain:
             # Chain target (3-way): the next THROW's grasp if committed; else, when
             # the queue is EMPTY (no next object detected yet, ①a), the full
@@ -1608,7 +1673,7 @@ class PushSkill(ManipulationSkill):
                             "direct chain (floor-strike risk!)"
                         )
                     else:
-                        vel_stroke[:, -1] = 0.0   # stroke now exits at rest
+                        seg_vel[-1][:, -1] = 0.0  # stroke (or its hold) now exits at rest
                         push_end_dq = zero6
                         traj_r, vel_r, ts_r = rise
                         traj_j, vel_j, ts_j = trajectory(
@@ -1701,6 +1766,7 @@ class PushSkill(ManipulationSkill):
             "t_contact": t_contact,
             "approach_s": desc_end_t,
             "stroke_end_s": stroke_end_s,
+            "stroke_line_end_s": stroke_line_end_s,
             "theta": theta,
             "stroke_mode": PUSH_STROKE_MODE,
             "swing_mode": PUSH_SWING_MODE,
@@ -1723,6 +1789,58 @@ class PushSkill(ManipulationSkill):
     # ------------------------------------------------------------------
     # Push stroke helpers
     # ------------------------------------------------------------------
+    def _build_speed_hold(
+        self, q_end: np.ndarray, dq_end: np.ndarray, t_end: float,
+    ) -> "Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]":
+        """Knots that keep the stroke's exit joint velocity for ``_hold_s()``.
+
+        Returns ``(traj, vel, ts)`` (the knots AFTER the stroke's last one, on
+        the stroke's clock) or None when the hold is off or cannot start. Ends
+        early at a joint limit (minus PUSH_HOLD_LIMIT_MARGIN), when the paddle
+        bottom would sink below where the stroke left it, or past
+        PUSH_HOLD_MAX_RADIUS.
+        """
+        hold_s = _hold_s()
+        if hold_s <= 0.0 or float(np.max(np.abs(dq_end))) < 1e-6:
+            return None
+        robot = self.ctx.robot
+        dt = 1.0 / PUSH_STROKE_HZ
+        n = int(round(hold_s / dt))
+        q0 = np.asarray(q_end, dtype=float)[:6]
+        dq = np.asarray(dq_end, dtype=float)[:6]
+        limits = np.asarray(robot.joint_limits, dtype=float)[:6]
+        z_floor = self._paddle_bottom_z(robot.forward_kinematics(q0)) - PUSH_TRANSIT_SAG_TOL
+        knots: list[np.ndarray] = []
+        why = ""
+        for k in range(1, n + 1):
+            q = q0 + dq * (k * dt)
+            if (np.any(q < limits[:, 0] + PUSH_HOLD_LIMIT_MARGIN)
+                    or np.any(q > limits[:, 1] - PUSH_HOLD_LIMIT_MARGIN)):
+                why = "joint limit"
+                break
+            T = robot.forward_kinematics(q)
+            if self._paddle_bottom_z(T) < z_floor:
+                why = "paddle would sink"
+                break
+            if float(np.hypot(T[0, 3], T[1, 3])) > PUSH_HOLD_MAX_RADIUS:
+                why = f"radius {PUSH_HOLD_MAX_RADIUS:.2f} m"
+                break
+            knots.append(q)
+        if not knots:
+            self.ctx.log.warn(f"Push speed hold skipped at its first knot ({why})")
+            return None
+        traj = np.column_stack(knots)
+        vel = np.repeat(dq[:, None], len(knots), axis=1)
+        ts = float(t_end) + dt * np.arange(1, len(knots) + 1)
+        T_last = robot.forward_kinematics(knots[-1])
+        self.ctx.log.info(
+            f"Push speed hold {len(knots) * dt * 1000:.0f} ms"
+            + (f" (cut short: {why})" if why else "")
+            + f": TCP to r={float(np.hypot(T_last[0, 3], T_last[1, 3])):.2f} m, "
+            f"z={float(T_last[2, 3]):+.3f} m"
+        )
+        return traj, vel, ts
+
     @staticmethod
     def _stroke_time_to(s: float) -> float:
         """Time (s) for the run-up + cruise profile to cover distance ``s``.
