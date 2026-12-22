@@ -516,7 +516,8 @@ class PieceRunner(CycleThrowRunner):
         # height, in the paddle's own orientation (the planner's IK is for its
         # cup-down tool and does not reach every stroke end).
         q_hover = self._above(U[0])
-        q_lift = self._above(U[min(int(piece.meta["i_cut"]), len(U) - 1)])
+        # above the END OF THE CARTESIAN STROKE (i_lift; = i_cut without a speed hold)
+        q_lift = self._above(U[min(int(piece.meta.get("i_lift", piece.meta["i_cut"])), len(U) - 1)])
         if q_hover is None or q_lift is None:
             self.stats["push_no_ik"] += 1
             if self._fallback(obj, "no pose above the backswing / stroke end"):

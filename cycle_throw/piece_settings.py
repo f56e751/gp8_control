@@ -36,6 +36,8 @@ def apply(cfg=None) -> dict:
     ps = sys.modules.get("gp8_control.skills.push_skill")
     if ps is not None and "GP8_PUSH_ACCEL" in eff:
         ps.PUSH_ACCEL = float(eff["GP8_PUSH_ACCEL"])
+    if ps is not None and "GP8_PUSH_SPEED" in eff:
+        ps.PUSH_SPEED = float(eff["GP8_PUSH_SPEED"])
     if cfg is not None and "GP8_PUSH_MAX_REACH" in eff:
         cfg.PUSH_MAX_REACH = float(eff["GP8_PUSH_MAX_REACH"])
     return eff
