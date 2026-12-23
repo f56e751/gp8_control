@@ -118,6 +118,8 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         events = self._sim.core.pop_reward_events()
         self._sim._prune_resolved_sim_objects(events)
         reward = float(sum(float(e.get("reward", 0.0)) for e in events))
+        for e in events:
+            e["decision_step"] = self._decision_step(e)
         if item is _DONE:
             obs = self._pending_obs
             info = dict(self.last_result, reward_events=events, episode_end=True)
@@ -125,6 +127,16 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         obs, info = item
         info = dict(info, reward_events=events)
         return obs, reward, False, False, info
+
+    def _decision_step(self, event) -> int | None:
+        """The step (0, 1, .. in the episode) an object's reward belongs to: the one
+        that chose it, or for an object never handled the last that could have.
+        Results come ~3 steps after the choice. None: no step in particular."""
+        if event["collateral"]:
+            return None
+        steps = self._choice_step if event["manipulated"] else self._offer_step
+        k = steps.get(event["sim_object_id"])
+        return None if k is None else min(k, self._step_count - 1)
 
     def close(self) -> None:
         self._shutdown()
@@ -157,6 +169,8 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         self._n_decide = 0
         self._offered_at: dict = {}       # track id -> (decision, candidate item)
         self._chosen_at: dict = {}        # track id -> decision the agent chose it
+        self._offer_step: dict = {}       # sim object id -> last step (0, 1, ..) it was on offer
+        self._choice_step: dict = {}      # sim object id -> last step that chose it
 
         def ok():
             if self._stop:
@@ -179,7 +193,8 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
                                     sim_s=round(self._sim.core.sim_time(), 1),
                                     wall_s=round(time.monotonic() - w0, 1),
                                     warped_s=round(self._vt.warped_s, 1),
-                                    buf_rejects=self._buf.rejects[:5])
+                                    buf_rejects=self._buf.rejects[:5],
+                                    decisions=[dict(d) for d in runner.decisions])
             self._to_agent.put(_DONE)
 
         self._thread = threading.Thread(target=run, name="piece_env", daemon=True)
@@ -221,11 +236,15 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         self._resolve_missed(runner, cands, t_from)
         for c in cands:
             self._offered_at[int(c["o"]["id"])] = (self._n_decide, c)
+            self._offer_step[getattr(c["obj"], "sim_object_id", None)] = self._n_decide - 1
         obs = self._observe()
         mask = self._stack.decider.mask(cands)
         self._last_mask = mask
         slots = [int(o.track_id) for o in self._stack.decider.objects()]
-        info = {"action_mask": mask, "t_from": float(t_from),
+        # t_from = when the arm is free for this decision; with now and arm it is
+        # not observed, only recorded (tools/collect_piece_data.py)
+        info = {"action_mask": mask, "t_from": float(t_from), "now": float(runner.now()),
+                "arm": runner.arm["kind"],
                 "sim_time": float(self._sim.core.sim_time()), "slots": slots}
         self._sim.core.step_index = self._step_count
         self._to_agent.put((obs, info))
@@ -235,6 +254,7 @@ class GP8PieceEnv(gym.Env if gym is not None else object):
         choice = self._stack.decider.to_choice(a, cands, mask, slots)
         if choice is not None:
             self._chosen_at[int(choice[0]["o"]["id"])] = self._n_decide
+            self._choice_step[getattr(choice[0]["obj"], "sim_object_id", None)] = self._n_decide - 1
         return choice
 
     def _resolve_missed(self, runner, cands, t_from) -> None:

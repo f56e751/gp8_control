@@ -15,7 +15,7 @@ robot what it saw in training, and maps ``[slot, skill]`` back to the object:
 Policies (``GP8_PIECE_POLICY``): ``heuristic`` (the app's rule: first valid
 slot, push if allowed, else throw), ``upstream`` (a deterministic test policy:
 most upstream valid slot, throw if allowed) or the path of a MaskablePPO
-``.zip`` (deterministic). ``remaining_time_frac`` (an episode feature in training)
+``.zip`` or a DQN ``.pt`` (deterministic). ``remaining_time_frac`` (an episode feature in training)
 runs over ``GP8_PIECE_POLICY_EPISODE_S`` (240 s) from the run start and
 wraps around on the robot.
 """
@@ -121,16 +121,30 @@ def upstream_action(mask: np.ndarray, max_objects: int) -> np.ndarray:
 
 
 def load_policy(spec: str, max_objects: int):
-    """``heuristic``, ``upstream`` (a test policy) or a MaskablePPO .zip ->
-    (obs, mask) -> [slot, skill]."""
+    """``heuristic``, ``upstream`` (a test policy), a MaskablePPO .zip or a DQN .pt
+    (tools/train_dqn.py) -> (obs, mask) -> [slot, skill]."""
     spec = (spec or "").strip()
     if spec in ("", "heuristic", "rule"):
         return lambda obs, mask: heuristic_action(mask, max_objects)
     if spec == "upstream":
         return lambda obs, mask: upstream_action(mask, max_objects)
+    n_sk = len(SKILL_NAMES)
+    if spec.endswith(".pt"):
+        import torch
+
+        from gp8_control.rl.dqn import load_qnet, masked_argmax
+
+        net = load_qnet(os.path.expanduser(spec))
+
+        def act_q(obs, mask):
+            with torch.no_grad():
+                q = net(torch.as_tensor(obs[None]))
+            f = int(masked_argmax(q, torch.as_tensor(np.asarray(mask, bool).reshape(1, -1))))
+            return np.array([f // n_sk, f % n_sk])
+
+        return act_q
     from sb3_contrib import MaskablePPO
 
-    n_sk = len(SKILL_NAMES)
     try:
         model = MaskablePPO.load(spec, device="cpu")
     except (ModuleNotFoundError, AttributeError, ValueError):

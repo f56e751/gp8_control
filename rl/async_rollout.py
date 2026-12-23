@@ -34,11 +34,12 @@ The learner listens on 127.0.0.1 by default (robot17 blocks inbound ports);
 start the remote side through ``ssh -R PORT:127.0.0.1:PORT`` and connect
 to 127.0.0.1:PORT there.
 
-Each remote worker gets the learner's env factory, seed and ``GP8_*`` env vars
-over the connection and then runs ``_worker`` exactly as a local one (same
-code on both machines). A step is ~1 s of planner time and the env's clocks
-stand still while it waits for its action, so the network adds nothing to the
-env's timing.
+Each remote worker gets the learner's env factory, seed, ``GP8_*`` env vars and
+belt / bin settings (``GT_BELT``, ``GT_BIN_X``, ``GT_BIN_Z``) over the connection
+and then runs ``_worker`` exactly as a local one (same code and planner models
+on both machines). A step is ~1 s of planner time and the env's clocks stand
+still while it waits for its action, so the network adds nothing to the env's
+timing.
 Piece env only: ``CauseCreditCallback`` moves rewards along buffer rows of
 one env, which the segment layout does not keep (the piece env sends no
 ``credit_moves``).
@@ -67,8 +68,8 @@ def _worker(remote, parent_remote, env_fn_wrapper, seed) -> None:
         parent_remote.close()
     env = env_fn_wrapper.var()
     remote.send((env.observation_space, env.action_space))
-    obs, _ = env.reset(seed=seed)
-    remote.send((obs, env.action_masks()))
+    obs, first = env.reset(seed=seed)
+    remote.send((obs, env.action_masks(), first))
     try:
         while True:
             cmd, data = remote.recv()
@@ -76,7 +77,7 @@ def _worker(remote, parent_remote, env_fn_wrapper, seed) -> None:
                 obs, reward, term, trunc, info = env.step(data)
                 if term or trunc:
                     info["terminal_observation"] = obs
-                    obs, _ = env.reset()
+                    obs, info["reset_info"] = env.reset()
                 remote.send((obs, env.action_masks(), float(reward), bool(term), bool(trunc), info))
             elif cmd == "close":
                 break
@@ -142,8 +143,9 @@ class AsyncEnvPool:
             self.procs.append(p)
         if remote_env_fns:
             # Remote workers (module docstring): accept one connection per env,
-            # hand it its factory, seed and the GP8_* env vars.
-            env = {k: v for k, v in os.environ.items() if k.startswith("GP8_")}
+            # hand it its factory, seed, the GP8_* env vars and the belt / bin settings.
+            env = {k: v for k, v in os.environ.items()
+                   if k.startswith("GP8_") or k in ("GT_BELT", "GT_BIN_X", "GT_BIN_Z")}
             with Listener(remote_listen, authkey=authkey) as listener:
                 print(f"[async] waiting for {len(remote_env_fns)} remote envs on {remote_listen}", flush=True)
                 for k, fn in enumerate(remote_env_fns):
@@ -157,11 +159,12 @@ class AsyncEnvPool:
             r.recv()
         self.vec_env = _SpacesVecEnv(self, obs_space, act_space)
         self.obs, self.mask = [None] * self.n, [None] * self.n
+        self.info = [None] * self.n                  # info that came with obs
         self.start = [True] * self.n                 # obs is the first of an episode
         self.waiting = set(range(self.n))            # obs given, no action yet
         self.dead: set = set()                       # remote envs whose connection broke
         for i, r in enumerate(self.remotes):
-            self.obs[i], self.mask[i] = r.recv()
+            self.obs[i], self.mask[i], self.info[i] = r.recv()
         self._ep_r = [0.0] * self.n
         self._ep_l = [0] * self.n
         self.t0 = time.time()
@@ -204,6 +207,7 @@ class AsyncEnvPool:
                 self._mon.flush()
                 self._ep_r[i], self._ep_l[i] = 0.0, 0
             self.obs[i], self.mask[i], self.start[i] = obs, mask, bool(term or trunc)
+            self.info[i] = info.get("reset_info", info)
             self.waiting.add(i)
             yield i, reward, term, trunc, info, ep
 
