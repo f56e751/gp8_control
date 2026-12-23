@@ -23,6 +23,27 @@ import os
 import time
 
 
+class _OfferLog:
+    """A policy decider that also notes, per object, what the policy did the last
+    time it could have taken it: "skipped", "chose another" or "chosen"."""
+
+    def __init__(self, decide) -> None:
+        self.decide, self.last_offer = decide, {}       # sim object id -> note
+
+    def __getattr__(self, name):
+        return getattr(self.decide, name)
+
+    def __call__(self, runner, cands, t_from):
+        choice = self.decide(runner, cands, t_from)
+        _obs, mask, slots, _action = self.decide.last
+        valid = {tid for slot, tid in enumerate(slots) if mask[slot].any()}
+        for c in cands:
+            if int(c["o"]["id"]) in valid:
+                self.last_offer[getattr(c["obj"], "sim_object_id", None)] = (
+                    "skipped" if choice is None else "chosen" if choice[0] is c else "chose another")
+        return choice
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seconds", type=float, default=60.0, help="planner seconds to run")
@@ -58,7 +79,7 @@ def main(argv=None) -> int:
             t_end[0] = r.now() + args.seconds
         return r.now() < t_end[0]
 
-    decide = stack.policy_decider(args.policy) if args.policy else None
+    decide = _OfferLog(stack.policy_decider(args.policy)) if args.policy else None
     holder["r"] = stack.build(decide)
     err = None
     try:
@@ -76,9 +97,13 @@ def main(argv=None) -> int:
                buf_rejects=stack.buf.rejects[:5] if stack.vt is not None else None)
     stack.close()
     rows: dict = {}
+    passed: dict = {}                       # why the objects that rode past were not taken
     for e in events:
         if not (e["manipulated"] or e["collateral"]):
             k = "rode past"
+            if decide is not None:
+                why = decide.last_offer.get(e["sim_object_id"], "never offered")
+                passed[why] = passed.get(why, 0) + 1
         elif e["actual_bin_name"] and e["actual_bin_name"] == e["class_bin_name"]:
             k = "in its bin"
         else:
@@ -86,6 +111,7 @@ def main(argv=None) -> int:
         key = f"{e['class_name']} {e.get('manipulated_skill') or '-'}: {k}"
         rows[key] = rows.get(key, 0) + 1
     out["outcomes"] = dict(sorted(rows.items()))
+    out["rode_past"] = dict(sorted(passed.items()))
     print("RESULT", json.dumps(out, default=str), flush=True)
     return 0 if err is None else 1
 

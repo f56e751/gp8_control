@@ -70,6 +70,25 @@ $PY -m gp8_control.tools.train_ppo_smoke --env piece --out-dir $OUT \
 - 리셋마다 트윈과 링크가 새로 뜬다 (몇 초). 에피소드는 길게 (240 s) 잡는 편이 낫다.
 - `--eval-only`, `--trace-jsonl` 은 기존 환경 전용이다. 평가는 5 절로 한다.
 
+### offline 학습 (데이터 수집 → IQL / BC)
+
+rollout 이 학습 시간의 대부분이라, 정해진 정책으로 데이터를 한 번 모아 두고 그 데이터로만 학습할 수 있다.
+
+```bash
+# 수집: episode 마다 정책 하나 (rule / 학습된 zip) + 10~20% 의 step 은 valid action 중 무작위
+python -m gp8_control.tools.collect_piece_data --out-dir D --steps 50000 --n-envs 5 \
+    --policy rule --policy A=a.zip --policy B=b.zip --random 0.1 0.2
+# 보상을 원인이 된 결정으로 옮김 (D/transitions_request.npz; --knocked 는 밀려 나간 물체까지)
+python -m gp8_control.tools.relabel_piece_rewards D
+# IQL (--beta 0 = BC). iql.zip 은 MaskablePPO 형식이라 train_ppo_smoke --model 로 이어서 학습할 수 있다
+python -m gp8_control.tools.train_iql --data D/transitions_request.npz --out-dir OUT --init-model b.zip
+```
+
+계획 시간 초과는 planner 를 돌리는 기계의 속도에 달려 있다. 환경을 너무 많이 동시에 돌리면 실기보다 시간 초과가
+훨씬 많은 데이터가 된다 (17 개: 결정의 21%, 6 개: 4%). 평가는 실기 planner 가 도는 robot6 에서 한 번에 하나씩 한다.
+`tools/train_dqn.py` (replay buffer + Double DQN) 는 같은 환경에서 PPO 보다 낮아 쓰지 않는다. buffer 와 network 는
+위 도구들이 쓴다.
+
 ## 5. 환경 정의 (학습할 때 알아야 할 것)
 
 - **결정 시점**: 조각 모드가 다음 단계를 정할 때 묻는다. 들고 있는 물체를 던지기 약 3 s 전 (`RT_AHEAD`),
@@ -158,3 +177,7 @@ python -m gp8_control.tools.real2sim track RECORD                          # 실
 - **트윈 카메라 시야 제한을 끄지 말 것** (`GP8_SIM_CAM_FOV_GATE=0`): 빗나간 push 뒤 남은 캔이 로봇 앞에서 다시 잡혀,
   실기에는 없는 결정이 생긴다.
 - **실기 결과 데이터는 아직 적다**: 실제 물체로 통에 들어간 비율은 기록되지 않는다 (영상 대조 필요).
+- **다른 물체의 조작에 밀려 나간 물체**: 트윈은 결과가 정해진 물체를 목록에서 지우지만 (`_prune_resolved_sim_objects`),
+  실기는 그 물체가 없어진 것을 모르고 목록에 남긴다. 정책은 학습 중에 그런 물체를 본 적이 없다. 또 밀려서 자기 통에
+  들어간 물체는 +1 이 아니라 -0.3 을 받는다 (옛 통 이름과 비교, `CLASS_BIN_BY_OBJECT_CLASS`);
+  `relabel_piece_rewards --knocked` 는 데이터에서 이를 고친다.
